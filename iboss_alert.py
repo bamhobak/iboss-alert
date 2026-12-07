@@ -17,9 +17,11 @@
   DRY_RUN           1=텔레그램 전송 없이 콘솔에만 (기본 0)
   FETCHER_URL       Supabase 엣지 함수 주소 (있으면 그쪽으로 대신 받는다)
   FETCHER_KEY       그 함수 호출용 Supabase anon 키
+  CHROME_FALLBACK   1=직접 요청이 막히면 진짜 크롬을 켜서 읽는다 (기본 0, 서버컴은 1)
+  CHROME_PATH       크롬 실행 파일 (기본 C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe)
 """
 
-APP_VERSION = "1.0.06"
+APP_VERSION = "1.0.07"
 
 import html
 import json
@@ -116,6 +118,20 @@ RETRY_WAITS = (300,)
 FETCHER_URL = os.environ.get("FETCHER_URL", "").strip()
 FETCHER_KEY = os.environ.get("FETCHER_KEY", "").strip()
 
+# 크롬 경로 (2026-12-07, 사용자 결정). 아이보스가 Cloudflare 확인 화면을 수시로·길게 켜 둔다
+# (12-03~07 4일). 직접 요청은 403 challenge 를 받고, Playwright 가 띄운 크롬은 창이 있든 없든
+# '잠시만 기다리십시오' 에서 멈췄다(조종 흔적을 알아본다). 평범하게 켠 크롬은 통과했다(서버 실측
+# 목록 20건). 그래서 크롬을 보통 프로그램처럼 켜고, 확인이 스스로 끝날 때까지 붙지 않고 기다린
+# 뒤에만 붙어서 목록을 읽는다. 캡차 대행 서비스·지문 위조는 쓰지 않고, 사람 손이 필요한
+# 확인(체크박스 등)으로 바뀌면 거기서 실패로 끝낸다. 직접 요청이 막혔을 때만 쓴다.
+CHROME_FALLBACK = os.environ.get("CHROME_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "y")
+CHROME_PATH = os.environ.get(
+    "CHROME_PATH", r"C:\Program Files\Google\Chrome\Application\chrome.exe").strip()
+CHROME_PROFILE = str(Path(__file__).with_name("chrome-profile"))   # 통과 쿠키를 판 사이에 이어 쓴다
+CHROME_PORT = 9333
+CHROME_WAIT = 40            # 확인 화면이 스스로 지나가길 기다리는 최대 초
+LIST_TITLE_MARK = "아이보스"   # 진짜 게시판 제목: '대행의뢰 - 마케팅 대행 - 아이보스'
+
 
 def env_flag(name, default="0"):
     return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "y")
@@ -151,6 +167,61 @@ def fetch_via_edge(category):
     return d["html"], ""
 
 
+def fetch_chrome(category):
+    """진짜 크롬을 평범하게 켜서 목록을 읽는다. 직접 요청이 막혔을 때만 부른다.
+
+    1) 크롬을 보통 프로그램처럼 켠다(자동화 표시 없음). 확인 화면은 크롬이 스스로 처리한다.
+    2) 그동안은 붙지 않는다. 디버그 포트의 /json/list(HTTP)로 탭 제목만 본다.
+    3) 제목이 진짜 게시판 제목이 되면 그때 붙어서 HTML 을 읽고 크롬을 끝낸다.
+    """
+    import subprocess
+    import urllib.request
+
+    url = LIST_URL if not category else f"{LIST_URL}?category_1={category}"
+    if not os.path.exists(CHROME_PATH):
+        return None, f"크롬이 없다: {CHROME_PATH}"
+    proc = subprocess.Popen(
+        [CHROME_PATH, f"--user-data-dir={CHROME_PROFILE}",
+         f"--remote-debugging-port={CHROME_PORT}", "--remote-debugging-address=127.0.0.1",
+         "--no-first-run", "--no-default-browser-check", "--disable-sync",
+         "--window-position=-2400,-2400", "--window-size=1366,900", url],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        title = ""
+        passed = False
+        deadline = time.time() + CHROME_WAIT
+        while time.time() < deadline:
+            time.sleep(1.5)
+            try:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{CHROME_PORT}/json/list", timeout=3) as r:
+                    tabs = json.loads(r.read().decode("utf-8", "replace"))
+            except Exception:
+                continue                       # 크롬이 아직 뜨는 중
+            tab = next((t for t in tabs if t.get("type") == "page"
+                        and "i-boss" in t.get("url", "")), None)
+            title = (tab or {}).get("title", "")
+            if LIST_TITLE_MARK in title:
+                passed = True
+                break
+        if not passed:
+            return None, f"크롬도 확인 화면에서 넘어가지 못했다 (제목: {title or '없음'})"
+
+        time.sleep(1.5)                        # 목록이 다 그려지게
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            b = p.chromium.connect_over_cdp(f"http://127.0.0.1:{CHROME_PORT}")
+            pages = [pg for c in b.contexts for pg in c.pages if "i-boss" in pg.url]
+            page_html = pages[0].content() if pages else ""
+        if 'href="/ab-1958-' not in page_html:
+            return None, f"크롬으로 열었지만 목록이 없다 (제목: {title})"
+        return page_html, ""
+    finally:
+        # 자식 프로세스까지 같이 끝낸다 — 고아 크롬이 남으면 다음 판에 프로필이 잠긴다
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def fetch_list(category):
     """분류 하나의 목록 HTML. 못 받으면 (None, 사유) 를 돌려준다 — 예외로 죽지 않는다.
 
@@ -158,7 +229,8 @@ def fetch_list(category):
     실패하면 직접 요청도 한 번 해 본다 — 내 PC 에서 돌릴 때는 그게 정답이다.
     """
     routes = ([("엣지", fetch_via_edge)] if FETCHER_URL and FETCHER_KEY else []) \
-        + [("직접", fetch_direct)]
+        + [("직접", fetch_direct)] \
+        + ([("크롬", fetch_chrome)] if CHROME_FALLBACK else [])
     why = "?"
     for i, wait in enumerate((0,) + RETRY_WAITS):
         if wait:
